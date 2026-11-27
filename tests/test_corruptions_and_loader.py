@@ -98,11 +98,69 @@ def test_cifar10c_md5_mismatch_and_label_mismatch(tmp_path, monkeypatch):
     root = str(tmp_path / "data")
     with pytest.raises(RuntimeError, match="corrupt"):
         corr.build(root, str(tmp_path / "out"), verbose=False)
-    assert not any(f.endswith(".npy") for f in os.listdir(corr.raw_dir(root)))   # nothing half-trusted is kept
+    d = corr.raw_dir(root)
+    assert not os.path.exists(d) or not os.listdir(d)                            # nothing unverified is kept
+    assert not os.path.exists(d + ".partial")
     monkeypatch.setattr(corr, "CIFAR10C_MD5", "")                                 # skip the MD5 check
     _patch_test_set(monkeypatch, n, test_labels[::-1].copy())
     with pytest.raises(RuntimeError, match="labels do not match"):
         corr.build(root, str(tmp_path / "out2"), verbose=False)
+
+
+class _FlakyFile:
+    """Serves bytes[offset:], raising a connection error after `fail_after` bytes (once per opener)."""
+
+    def __init__(self, data, offset, fail_after):
+        self.data, self.pos, self.fail_at = data, offset, (offset + fail_after if fail_after else None)
+
+    def read(self, size=-1):
+        if self.fail_at is not None and self.pos >= self.fail_at:
+            raise ConnectionAbortedError("simulated drop")
+        end = len(self.data) if size < 0 else self.pos + size
+        if self.fail_at is not None:
+            end = min(end, self.fail_at)
+        b = self.data[self.pos:end]
+        self.pos += len(b)
+        return b
+
+    def close(self):
+        pass
+
+
+def test_cifar10c_resumes_after_dropped_connection(tmp_path, monkeypatch):
+    n = 6
+    test_labels = np.arange(n) % 10
+    tar_path = tmp_path / "CIFAR-10-C.tar"
+    md5 = _fake_cifar10c_tar(tar_path, n, test_labels)
+    data_bytes = open(tar_path, "rb").read()
+    offsets = []
+
+    def opener(url, offset):                  # drops twice mid-stream, then serves the rest
+        offsets.append(offset)
+        return _FlakyFile(data_bytes, offset, fail_after=len(data_bytes) // 3 if len(offsets) <= 2 else None)
+
+    monkeypatch.setattr(corr.time, "sleep", lambda s: None)
+    root = str(tmp_path / "data")
+    d = corr.download_cifar10c(root, url="unused", md5=md5, opener=opener)
+    assert offsets[0] == 0 and len(offsets) == 3 and 0 < offsets[1] < offsets[2] < len(data_bytes)
+    assert sorted(os.listdir(d)) == sorted(corr.needed_members())
+    assert not os.path.exists(d + ".partial")
+    ref = np.load(io.BytesIO(tarfile.open(tar_path).extractfile("CIFAR-10-C/fog.npy").read()))
+    assert np.array_equal(np.load(os.path.join(d, "fog.npy")), ref)
+
+
+def test_cifar10c_gives_up_after_retries_and_keeps_nothing(tmp_path, monkeypatch):
+    n = 4
+    tar_path = tmp_path / "CIFAR-10-C.tar"
+    md5 = _fake_cifar10c_tar(tar_path, n, np.arange(n))
+    data_bytes = open(tar_path, "rb").read()
+    monkeypatch.setattr(corr.time, "sleep", lambda s: None)
+    opener = lambda url, offset: _FlakyFile(data_bytes, offset, fail_after=len(data_bytes) // 50)
+    root = str(tmp_path / "data")
+    with pytest.raises(ConnectionAbortedError):
+        corr.download_cifar10c(root, url="unused", md5=md5, opener=opener)
+    d = corr.raw_dir(root)
+    assert not os.path.exists(d) and not os.path.exists(d + ".partial")
 
 
 def test_build_cache_rejects_stale_cache(tmp_path, monkeypatch):

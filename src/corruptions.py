@@ -12,8 +12,10 @@ ImageNet-C severity constants, not the CIFAR-10-C ones, so they are NOT used for
 """
 import argparse
 import hashlib
+import http.client
 import io
 import os
+import shutil
 import tarfile
 import time
 import urllib.request
@@ -159,20 +161,59 @@ def all_cache_files(out):
         [os.path.join(cache_dir(out), "labels.npy")]
 
 
-class _MD5Reader:
-    """File-like wrapper that hashes everything read through it (so the archive is checked while streaming)."""
+def _open(url, offset=0):
+    """Open `url` for reading from byte `offset` (HTTP Range request when offset > 0)."""
+    req = urllib.request.Request(url)
+    if offset:
+        req.add_header("Range", f"bytes={offset}-")
+    resp = urllib.request.urlopen(req, timeout=60)
+    if offset and getattr(resp, "status", 206) != 206:
+        resp.close()
+        raise RuntimeError("the server does not support resuming (no HTTP 206); run the step again")
+    return resp
 
-    def __init__(self, f, total=CIFAR10C_SIZE):
-        self.f, self.md5, self.n, self.total, self.t0 = f, hashlib.md5(), 0, total, time.time()
+
+class _ResumingMD5Reader:
+    """File-like reader over a URL that (1) hashes every byte it returns, so the archive's MD5 is checked while
+    streaming, and (2) resumes after a dropped connection with an HTTP Range request from the current byte. At most
+    `max_reconnects` reconnections per download, so a 2.9 GB download survives network hiccups without starting
+    over, but a connection that keeps failing stops with an error."""
+
+    def __init__(self, url, total=CIFAR10C_SIZE, max_reconnects=10, opener=None):
+        self.url, self.total, self.max_reconnects = url, total, max_reconnects
+        self.opener = opener or _open
+        self.md5, self.n, self.t0, self.reconnects = hashlib.md5(), 0, time.time(), 0
+        self.f = self.opener(url, 0)
 
     def read(self, size=-1):
-        b = self.f.read(size)
+        while True:
+            try:
+                b = self.f.read(size)
+                break
+            except (OSError, http.client.HTTPException) as e:      # connection reset / aborted / timed out
+                self.reconnects += 1
+                if self.reconnects > self.max_reconnects:
+                    raise
+                print(f"  CIFAR-10-C: connection lost at {self.n / 1e9:.2f} GB ({type(e).__name__}); "
+                      f"resuming from there (reconnect {self.reconnects}/{self.max_reconnects})", flush=True)
+                try:
+                    self.f.close()
+                except Exception:
+                    pass
+                time.sleep(min(30, 2 ** self.reconnects))
+                self.f = self.opener(self.url, self.n)
         self.md5.update(b)
         self.n += len(b)
         if self.n // (256 << 20) != (self.n - len(b)) // (256 << 20):
             print(f"  CIFAR-10-C: {self.n / 1e9:.2f} / {self.total / 1e9:.2f} GB "
                   f"({self.n / 1e6 / max(time.time() - self.t0, 1e-6):.0f} MB/s)", flush=True)
         return b
+
+    def close(self):
+        try:
+            self.f.close()
+        except Exception:
+            pass
 
 
 def raw_dir(data_root):
@@ -183,42 +224,53 @@ def needed_members():
     return [f"{name}.npy" for _, name in CORRUPTIONS] + ["labels.npy"]
 
 
-def download_cifar10c(data_root, url=None, md5=None):
-    """Stream the official CIFAR-10-C tar, verify its MD5, keep only the needed .npy members."""
+def download_cifar10c(data_root, url=None, md5=None, opener=None):
+    """Stream the official CIFAR-10-C tar, verify its MD5, keep only the needed .npy members.
+
+    Members are extracted into a staging folder and moved into place only after the MD5 of the whole archive has
+    been verified, so an interrupted or corrupt download never leaves files that look complete."""
     url = url or CIFAR10C_URL
     md5 = CIFAR10C_MD5 if md5 is None else md5
     d = raw_dir(data_root)
     if all(os.path.exists(os.path.join(d, m)) for m in needed_members()):
         return d
-    os.makedirs(d, exist_ok=True)
+    staging = d + ".partial"
+    shutil.rmtree(staging, ignore_errors=True)
+    os.makedirs(staging)
     print(f"downloading CIFAR-10-C ({CIFAR10C_SIZE / 1e9:.1f} GB, streamed; only 7 files are kept) ...", flush=True)
     written = []
-    with urllib.request.urlopen(url) as resp:
-        reader = _MD5Reader(resp)
+    reader = _ResumingMD5Reader(url, opener=opener)
+    try:
         with tarfile.open(fileobj=reader, mode="r|") as tar:
             for member in tar:
                 base = os.path.basename(member.name)
                 if member.isfile() and base in needed_members():
                     src = tar.extractfile(member)
-                    tmp = os.path.join(d, base + ".tmp")
-                    with open(tmp, "wb") as f:
+                    with open(os.path.join(staging, base), "wb") as f:
                         while True:
                             chunk = src.read(1 << 20)
                             if not chunk:
                                 break
                             f.write(chunk)
-                    os.replace(tmp, os.path.join(d, base))
                     written.append(base)
         while reader.read(1 << 20):          # hash the trailing padding of the archive too
             pass
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    finally:
+        reader.close()
     got = reader.md5.hexdigest()
-    if md5 and got != md5:
-        for b in written:
-            os.remove(os.path.join(d, b))
-        raise RuntimeError(f"CIFAR-10-C download is corrupt (MD5 {got}, expected {md5}); run the step again")
     missing = [m for m in needed_members() if m not in written]
-    if missing:
-        raise RuntimeError(f"CIFAR-10-C archive did not contain {missing}")
+    if (md5 and got != md5) or missing:
+        shutil.rmtree(staging, ignore_errors=True)
+        if missing:
+            raise RuntimeError(f"CIFAR-10-C archive did not contain {missing}")
+        raise RuntimeError(f"CIFAR-10-C download is corrupt (MD5 {got}, expected {md5}); run the step again")
+    os.makedirs(d, exist_ok=True)
+    for b in written:                        # verified: move into place
+        os.replace(os.path.join(staging, b), os.path.join(d, b))
+    shutil.rmtree(staging, ignore_errors=True)
     return d
 
 
